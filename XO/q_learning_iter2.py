@@ -1,114 +1,209 @@
-import math
+import argparse
 import pickle
 import random
+import sys
 import time
-from collections import Counter, deque
+from collections import Counter
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
-from tqdm.auto import tqdm
+
+try:
+    from tqdm.auto import tqdm
+except ImportError:
+    tqdm = None
 
 
-grid_shape = (4, 4)
-clear_grid = np.zeros(shape=grid_shape, dtype=np.int8)
-win_line_length = 3
+GRID_SHAPE = (4, 4)
+WIN_LINE_LENGTH = 3
+X_SIDE = 1
+O_SIDE = -1
+DRAW = 0
+EMPTY = 0
 
-WIN_PATTERNS = []
-for i in range(grid_shape[0]):
-    for j in range(grid_shape[1]):
-        for x_d, y_d in [(1, 0), (0, 1), (1, 1)]:
-            if (
-                i + (win_line_length - 1) * x_d >= clear_grid.shape[0]
-                or j + (win_line_length - 1) * y_d >= clear_grid.shape[1]
-            ):
-                continue
 
-            win_grid = clear_grid.copy()
-            for k in range(win_line_length):
-                win_grid[i + k * x_d, j + k * y_d] = 1
+@dataclass
+class TrainConfig:
+    episodes: int = 50_000
+    alpha: float = 0.2
+    epsilon: float = 0.15
+    first_move_epsilon: float = 0.5
+    gamma: float = 0.9
+    seed: int = 42
+    log_every: int = 1_000
+    states_path: Path = Path("saved_states_by_result/possible_states_by_layer.npz")
+    output_path: Path = Path("trained_q/q_s_a_iter2.pkl")
+    log_file: Path | None = None
+    use_tqdm: bool = True
 
-            WIN_PATTERNS.append(win_grid)
-            if x_d == 1 and y_d == 1:
-                WIN_PATTERNS.append(np.fliplr(win_grid))
+
+@dataclass
+class EpisodeResult:
+    winner: int | None
+    length: int
+
+
+class Tee:
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for stream in self.streams:
+            stream.write(data)
+            stream.flush()
+
+    def flush(self):
+        for stream in self.streams:
+            stream.flush()
+
+
+def parse_args() -> TrainConfig:
+    default_base_dir = Path(__file__).resolve().parent
+
+    parser = argparse.ArgumentParser(
+        description="Train Q(s, a) for modified 4x4 XO without changing notebook learning logic."
+    )
+    parser.add_argument("--episodes", type=int, default=TrainConfig.episodes)
+    parser.add_argument("--alpha", type=float, default=TrainConfig.alpha)
+    parser.add_argument("--epsilon", type=float, default=TrainConfig.epsilon)
+    parser.add_argument(
+        "--first-move-epsilon",
+        type=float,
+        default=TrainConfig.first_move_epsilon,
+    )
+    parser.add_argument("--gamma", type=float, default=TrainConfig.gamma)
+    parser.add_argument("--seed", type=int, default=TrainConfig.seed)
+    parser.add_argument("--log-every", type=int, default=TrainConfig.log_every)
+    parser.add_argument(
+        "--states-path",
+        type=Path,
+        default=default_base_dir / TrainConfig.states_path,
+    )
+    parser.add_argument(
+        "--output-path",
+        type=Path,
+        default=default_base_dir / TrainConfig.output_path,
+    )
+    parser.add_argument("--log-file", type=Path, default=None)
+    parser.add_argument("--no-tqdm", action="store_true")
+
+    args = parser.parse_args()
+
+    return TrainConfig(
+        episodes=args.episodes,
+        alpha=args.alpha,
+        epsilon=args.epsilon,
+        first_move_epsilon=args.first_move_epsilon,
+        gamma=args.gamma,
+        seed=args.seed,
+        log_every=args.log_every,
+        states_path=args.states_path,
+        output_path=args.output_path,
+        log_file=args.log_file,
+        use_tqdm=not args.no_tqdm,
+    )
+
+
+def configure_output(config: TrainConfig) -> None:
+    if config.log_file is None:
+        return
+
+    config.log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_stream = config.log_file.open("a", buffering=1)
+    sys.stdout = Tee(sys.stdout, log_stream)
+    sys.stderr = Tee(sys.stderr, log_stream)
+
+
+def build_win_patterns(grid_shape=GRID_SHAPE, win_line_length=WIN_LINE_LENGTH):
+    clear_grid = np.zeros(shape=grid_shape, dtype=np.int8)
+    win_patterns = []
+
+    for i in range(grid_shape[0]):
+        for j in range(grid_shape[1]):
+            for x_d, y_d in [(1, 0), (0, 1), (1, 1)]:
+                if (
+                    i + (win_line_length - 1) * x_d >= clear_grid.shape[0]
+                    or j + (win_line_length - 1) * y_d >= clear_grid.shape[1]
+                ):
+                    continue
+
+                win_grid = clear_grid.copy()
+                for k in range(win_line_length):
+                    win_grid[i + k * x_d, j + k * y_d] = 1
+
+                win_patterns.append(win_grid)
+                if x_d == 1 and y_d == 1:
+                    win_patterns.append(np.fliplr(win_grid))
+
+    return win_patterns
+
+
+WIN_PATTERNS = build_win_patterns()
+CLEAR_GRID = np.zeros(shape=GRID_SHAPE, dtype=np.int8)
+
 
 def check_is_terminal_win(state, terminal_states_patterns):
-    X_state = (state == 1).astype(np.int8)
-    O_state = (state == -1).astype(np.int8)
+    x_state = (state == X_SIDE).astype(np.int8)
+    o_state = (state == O_SIDE).astype(np.int8)
 
     for pattern in terminal_states_patterns:
         pattern = np.asarray(pattern)
-        if np.all(X_state[pattern == 1] == 1):
-            return 1
+        if np.all(x_state[pattern == 1] == 1):
+            return X_SIDE
 
     for pattern in terminal_states_patterns:
         pattern = np.asarray(pattern)
-        if np.all(O_state[pattern == 1] == 1):
-            return -1
+        if np.all(o_state[pattern == 1] == 1):
+            return O_SIDE
 
     return None
 
 
 def check_is_terminal_full(state):
-    return bool(np.all(state != 0))
+    return bool(np.all(state != EMPTY))
 
 
 def check_is_terminal(state, terminal_states_patterns=WIN_PATTERNS):
     winner = check_is_terminal_win(state, terminal_states_patterns)
-    if winner in (1, -1):
+    if winner in (X_SIDE, O_SIDE):
         return winner
     if check_is_terminal_full(state):
-        return 0
+        return DRAW
     return None
 
 
 def get_possible_moves(state):
-    return [tuple(index) for index in np.argwhere(state == 0)]
+    return [tuple(index) for index in np.argwhere(state == EMPTY)]
 
 
-def side_name(side):
-    if side == 1:
-        return "X"
-    if side == -1:
-        return "O"
-    raise ValueError(f"Invalid side: {side}")
+def load_state_layers(states_path: Path):
+    loaded = np.load(states_path)
+    return [loaded[f"layer_{idx}"] for idx in range(len(loaded.files))]
 
 
-def render_board(board):
-    symbols = {1: "X", -1: "O", 0: "."}
-    for row in board:
-        print(" ".join(symbols[int(x)] for x in row))
-    print()
-
-loaded = np.load("saved_states_by_result/possible_states_by_layer.npz")
-
-possible_states_layers_3d = [
-    loaded[f"layer_{idx}"]
-    for idx in range(len(loaded.files))
-]
-
-POSSIBLE_NONTERMINAL_STATES_LAYERS = possible_states_layers_3d.copy()
-
-for idx, layer in enumerate(POSSIBLE_NONTERMINAL_STATES_LAYERS):
-    print(idx, layer.shape)
-
-def get_possible_moves(state):
-    return [tuple(index) for index in np.argwhere(state == 0)]
+def print_layers_summary(state_layers):
+    print("Loaded non-terminal state layers:")
+    for idx, layer in enumerate(state_layers):
+        print(f"  layer={idx:02d} shape={layer.shape}")
 
 
-terminal_q_value = 0
-q_s_a = {}
+def init_q_s_a(state_layers, terminal_q_value=0):
+    q_s_a = {}
 
-for layer_indx, state_layer in enumerate(POSSIBLE_NONTERMINAL_STATES_LAYERS):
-    for state_indx, state in enumerate(state_layer):
-        possible_moves = get_possible_moves(state)
-        if len(possible_moves) == 0:
-            break
-        for possible_move in possible_moves:
-            q_s_a[(layer_indx, state_indx, possible_move)] = terminal_q_value
+    for layer_indx, state_layer in enumerate(state_layers):
+        for state_indx, state in enumerate(state_layer):
+            possible_moves = get_possible_moves(state)
+            if len(possible_moves) == 0:
+                break
+            for possible_move in possible_moves:
+                q_s_a[(layer_indx, state_indx, possible_move)] = terminal_q_value
+
+    return q_s_a
 
 
-def get_state_by_indx(layer_indx, state_indx):
-    return POSSIBLE_NONTERMINAL_STATES_LAYERS[layer_indx][state_indx]
+def get_state_by_indx(state_layers, layer_indx, state_indx):
+    return state_layers[layer_indx][state_indx]
 
 
 def random_argmax(actions_value):
@@ -120,12 +215,13 @@ def random_argmax(actions_value):
     ]
     return random.choice(best_actions)
 
-def policy(layer_indx, state_indx, q, epsilon=0.0):
-    state = get_state_by_indx(layer_indx, state_indx)
+
+def policy(state_layers, layer_indx, state_indx, q_s_a, epsilon=0.0):
+    state = get_state_by_indx(state_layers, layer_indx, state_indx)
     possible_moves = get_possible_moves(state)
 
     actions_value = {
-        move: q[(layer_indx, state_indx, move)]
+        move: q_s_a[(layer_indx, state_indx, move)]
         for move in possible_moves
     }
 
@@ -135,10 +231,11 @@ def policy(layer_indx, state_indx, q, epsilon=0.0):
     return random_argmax(actions_value)
 
 
-def get_index_by_state(layer_indx, state, board_orientation):
-    states_for_lookup = POSSIBLE_NONTERMINAL_STATES_LAYERS[layer_indx]
-
-    matches = np.where(np.all(states_for_lookup == state*board_orientation, axis=(1, 2)))[0]
+def get_index_by_state(state_layers, layer_indx, state, board_orientation):
+    states_for_lookup = state_layers[layer_indx]
+    matches = np.where(
+        np.all(states_for_lookup == state * board_orientation, axis=(1, 2))
+    )[0]
 
     if len(matches) == 0:
         raise ValueError(f"State not found in layer {layer_indx}")
@@ -205,25 +302,22 @@ def apply_move_or_unlucky(
     return board_orientation, layer_index, winner
 
 
-layers_count = len(POSSIBLE_NONTERMINAL_STATES_LAYERS)
+def run_episode(q_s_a, state_layers, config: TrainConfig) -> EpisodeResult:
+    layers_count = len(state_layers)
+    reward_win, reward_lose, reward_draw = 1, -1, 0
 
-alpha = 0.2
-epsilon = 0.15
-first_move_epsilon = 0.5
-gamma = 0.9
-
-reward_win, reward_lose, reward_draw = 1, -1, 0
-
-for _ in range(50_000):
     board_orientation = 1
     layer_index = 0
-    board_state = clear_grid.copy()
-    move_side = 1
+    board_state = CLEAR_GRID.copy()
+    move_side = X_SIDE
 
-    # -------------------------
-    # First move
-    # -------------------------
-    action = policy(0, 0, q_s_a, epsilon=first_move_epsilon)
+    action = policy(
+        state_layers,
+        0,
+        0,
+        q_s_a,
+        epsilon=config.first_move_epsilon,
+    )
     q_s_a_key = (0, 0, action)
 
     board_orientation, layer_index, winner = apply_move_or_unlucky(
@@ -238,22 +332,21 @@ for _ in range(50_000):
     move_side *= -1
 
     next_state_index = get_index_by_state(
+        state_layers,
         layer_index,
         board_state,
         board_orientation,
     )
 
-    # -------------------------
-    # Main episode loop
-    # -------------------------
     while layer_index < layers_count:
         episode_states_index = next_state_index
 
         action = policy(
+            state_layers,
             layer_index,
             episode_states_index,
             q_s_a,
-            epsilon,
+            config.epsilon,
         )
 
         q_s_a_key = (layer_index, episode_states_index, action)
@@ -273,29 +366,31 @@ for _ in range(50_000):
                 previous_key=q_s_a_key_previous,
                 current_reward=reward_win,
                 previous_reward=reward_lose,
-                alpha=alpha,
+                alpha=config.alpha,
             )
             break
 
-        elif winner == 0:
+        elif winner == DRAW:
             update_terminal_result(
                 q_s_a=q_s_a,
                 current_key=q_s_a_key,
                 previous_key=q_s_a_key_previous,
                 current_reward=reward_draw,
                 previous_reward=reward_draw,
-                alpha=alpha,
+                alpha=config.alpha,
             )
             break
 
         elif winner is None:
             next_state_index = get_index_by_state(
+                state_layers,
                 layer_index,
                 board_state,
                 board_orientation,
             )
 
             greedy_action = policy(
+                state_layers,
                 layer_index,
                 next_state_index,
                 q_s_a,
@@ -313,8 +408,8 @@ for _ in range(50_000):
                 previous_key=q_s_a_key_previous,
                 next_key=q_s_a_key_next,
                 reward=reward_draw,
-                gamma=gamma,
-                alpha=alpha,
+                gamma=config.gamma,
+                alpha=config.alpha,
             )
 
         else:
@@ -322,3 +417,144 @@ for _ in range(50_000):
 
         q_s_a_key_previous = q_s_a_key
         move_side *= -1
+
+    return EpisodeResult(winner=winner, length=layer_index)
+
+
+def q_values_sum(q_s_a):
+    return float(sum(q_s_a.values()))
+
+
+def format_rate(count, total):
+    if total == 0:
+        return 0.0
+    return count / total
+
+
+def log_window_stats(
+    episode,
+    window_results,
+    window_lengths,
+    q_sum,
+    previous_q_sum,
+    window_started_at,
+):
+    games_count = sum(window_results.values())
+    elapsed = time.perf_counter() - window_started_at
+    avg_length = float(np.mean(window_lengths)) if window_lengths else 0.0
+    q_delta = q_sum - previous_q_sum
+
+    print(
+        " | ".join(
+            [
+                f"episode={episode:,}",
+                f"X_win_rate={format_rate(window_results[X_SIDE], games_count):.4f}",
+                f"O_win_rate={format_rate(window_results[O_SIDE], games_count):.4f}",
+                f"draw_rate={format_rate(window_results[DRAW], games_count):.4f}",
+                f"avg_len_last_{games_count}={avg_length:.2f}",
+                f"q_sum={q_sum:.6f}",
+                f"q_sum_delta={q_delta:.6f}",
+                f"time_last_{games_count}={elapsed:.2f}s",
+            ]
+        )
+    )
+
+
+def train(q_s_a, state_layers, config: TrainConfig):
+    previous_q_sum = q_values_sum(q_s_a)
+    window_started_at = time.perf_counter()
+    window_results = Counter()
+    window_lengths = []
+    started_at = time.perf_counter()
+
+    episodes_iter = range(1, config.episodes + 1)
+    if tqdm is not None and config.use_tqdm:
+        episodes_iter = tqdm(episodes_iter, desc="Training")
+
+    for episode in episodes_iter:
+        result = run_episode(q_s_a, state_layers, config)
+        window_results[result.winner] += 1
+        window_lengths.append(result.length)
+
+        if episode % config.log_every == 0:
+            current_q_sum = q_values_sum(q_s_a)
+            log_window_stats(
+                episode=episode,
+                window_results=window_results,
+                window_lengths=window_lengths,
+                q_sum=current_q_sum,
+                previous_q_sum=previous_q_sum,
+                window_started_at=window_started_at,
+            )
+            previous_q_sum = current_q_sum
+            window_started_at = time.perf_counter()
+            window_results = Counter()
+            window_lengths = []
+
+    total_elapsed = time.perf_counter() - started_at
+    if window_lengths:
+        current_q_sum = q_values_sum(q_s_a)
+        log_window_stats(
+            episode=config.episodes,
+            window_results=window_results,
+            window_lengths=window_lengths,
+            q_sum=current_q_sum,
+            previous_q_sum=previous_q_sum,
+            window_started_at=window_started_at,
+        )
+
+    return {
+        "episodes": config.episodes,
+        "elapsed_seconds": total_elapsed,
+        "final_q_sum": q_values_sum(q_s_a),
+    }
+
+
+def save_result(q_s_a, state_layers, config: TrainConfig, training_summary):
+    config.output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    artifact = {
+        "q_s_a": q_s_a,
+        "training_summary": training_summary,
+        "config": {
+            key: str(value) if isinstance(value, Path) else value
+            for key, value in asdict(config).items()
+        },
+        "state_layers_count": len(state_layers),
+        "state_layers_shapes": [layer.shape for layer in state_layers],
+    }
+
+    with config.output_path.open("wb") as f:
+        pickle.dump(artifact, f, protocol=pickle.HIGHEST_PROTOCOL)
+
+    print(f"Saved q_s_a artifact to: {config.output_path.resolve()}")
+
+
+def main():
+    config = parse_args()
+    configure_output(config)
+
+    random.seed(config.seed)
+    np.random.seed(config.seed)
+
+    print("Training config:")
+    for key, value in asdict(config).items():
+        print(f"  {key}: {value}")
+
+    state_layers = load_state_layers(config.states_path)
+    print_layers_summary(state_layers)
+
+    q_s_a = init_q_s_a(state_layers)
+    print(f"Initialized q_s_a pairs: {len(q_s_a):,}")
+    print(f"Initial q_s_a values sum: {q_values_sum(q_s_a):.6f}")
+
+    training_summary = train(q_s_a, state_layers, config)
+    print("Training summary:")
+    for key, value in training_summary.items():
+        print(f"  {key}: {value}")
+
+    save_result(q_s_a, state_layers, config, training_summary)
+
+
+if __name__ == "__main__":
+    main()
