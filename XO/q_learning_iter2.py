@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
+import gc
 
 try:
     from tqdm.auto import tqdm
@@ -33,7 +35,8 @@ class TrainConfig:
     seed: int = 42
     log_every: int = 1_000
     states_path: Path = Path("saved_states_by_result/possible_states_by_layer.npz")
-    output_path: Path = Path("trained_q/q_s_a_iter2.pkl")
+    output_path: Path = Path("trained_q/q_s_a_iter2.parquet")
+    metadata_path: Path = Path("trained_q/q_s_a_iter2_metadata.pkl")
     log_file: Path | None = None
     use_tqdm: bool = True
 
@@ -85,6 +88,11 @@ def parse_args() -> TrainConfig:
         type=Path,
         default=default_base_dir / TrainConfig.output_path,
     )
+    parser.add_argument(
+        "--metadata-path",
+        type=Path,
+        default=default_base_dir / TrainConfig.metadata_path,
+    )
     parser.add_argument("--log-file", type=Path, default=None)
     parser.add_argument("--no-tqdm", action="store_true")
 
@@ -100,6 +108,7 @@ def parse_args() -> TrainConfig:
         log_every=args.log_every,
         states_path=args.states_path,
         output_path=args.output_path,
+        metadata_path=args.metadata_path,
         log_file=args.log_file,
         use_tqdm=not args.no_tqdm,
     )
@@ -425,6 +434,34 @@ def q_values_sum(q_s_a):
     return float(sum(q_s_a.values()))
 
 
+def q_values_stats(q_s_a):
+    values = q_s_a.values()
+    total = 0.0
+    below_min_count = 0
+    above_max_count = 0
+    min_value = float("inf")
+    max_value = float("-inf")
+
+    for value in values:
+        total += value
+        if value < -1.1:
+            below_min_count += 1
+        if value > 1.1:
+            above_max_count += 1
+        if value < min_value:
+            min_value = value
+        if value > max_value:
+            max_value = value
+
+    return {
+        "sum": float(total),
+        "below_minus_1_1_count": below_min_count,
+        "above_1_1_count": above_max_count,
+        "min": float(min_value),
+        "max": float(max_value),
+    }
+
+
 def format_rate(count, total):
     if total == 0:
         return 0.0
@@ -435,13 +472,14 @@ def log_window_stats(
     episode,
     window_results,
     window_lengths,
-    q_sum,
+    q_stats,
     previous_q_sum,
     window_started_at,
 ):
     games_count = sum(window_results.values())
     elapsed = time.perf_counter() - window_started_at
     avg_length = float(np.mean(window_lengths)) if window_lengths else 0.0
+    q_sum = q_stats["sum"]
     q_delta = q_sum - previous_q_sum
 
     print(
@@ -454,6 +492,10 @@ def log_window_stats(
                 f"avg_len_last_{games_count}={avg_length:.2f}",
                 f"q_sum={q_sum:.6f}",
                 f"q_sum_delta={q_delta:.6f}",
+                f"q_min={q_stats['min']:.6f}",
+                f"q_max={q_stats['max']:.6f}",
+                f"q_lt_-1.1={q_stats['below_minus_1_1_count']:,}",
+                f"q_gt_1.1={q_stats['above_1_1_count']:,}",
                 f"time_last_{games_count}={elapsed:.2f}s",
             ]
         )
@@ -461,7 +503,7 @@ def log_window_stats(
 
 
 def train(q_s_a, state_layers, config: TrainConfig):
-    previous_q_sum = q_values_sum(q_s_a)
+    previous_q_sum = q_values_stats(q_s_a)["sum"]
     window_started_at = time.perf_counter()
     window_results = Counter()
     window_lengths = []
@@ -477,57 +519,114 @@ def train(q_s_a, state_layers, config: TrainConfig):
         window_lengths.append(result.length)
 
         if episode % config.log_every == 0:
-            current_q_sum = q_values_sum(q_s_a)
+            current_q_stats = q_values_stats(q_s_a)
             log_window_stats(
                 episode=episode,
                 window_results=window_results,
                 window_lengths=window_lengths,
-                q_sum=current_q_sum,
+                q_stats=current_q_stats,
                 previous_q_sum=previous_q_sum,
                 window_started_at=window_started_at,
             )
-            previous_q_sum = current_q_sum
+            previous_q_sum = current_q_stats["sum"]
             window_started_at = time.perf_counter()
             window_results = Counter()
             window_lengths = []
 
     total_elapsed = time.perf_counter() - started_at
     if window_lengths:
-        current_q_sum = q_values_sum(q_s_a)
+        current_q_stats = q_values_stats(q_s_a)
         log_window_stats(
             episode=config.episodes,
             window_results=window_results,
             window_lengths=window_lengths,
-            q_sum=current_q_sum,
+            q_stats=current_q_stats,
             previous_q_sum=previous_q_sum,
             window_started_at=window_started_at,
         )
 
+    final_q_stats = q_values_stats(q_s_a)
     return {
         "episodes": config.episodes,
         "elapsed_seconds": total_elapsed,
-        "final_q_sum": q_values_sum(q_s_a),
+        "final_q_sum": final_q_stats["sum"],
+        "final_q_min": final_q_stats["min"],
+        "final_q_max": final_q_stats["max"],
+        "final_q_lt_minus_1_1": final_q_stats["below_minus_1_1_count"],
+        "final_q_gt_1_1": final_q_stats["above_1_1_count"],
     }
 
 
-def save_result(q_s_a, state_layers, config: TrainConfig, training_summary):
-    config.output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    artifact = {
-        "q_s_a": q_s_a,
+def q_s_a_to_dataframe_destructive(q_s_a, chunk_size=100_000):
+
+    chunks = []
+
+    while q_s_a:
+        n = min(chunk_size, len(q_s_a))
+
+        layers = np.empty(n, dtype=np.int8)
+        positions = np.empty(n, dtype=np.int32)
+        move_i = np.empty(n, dtype=np.int8)
+        move_j = np.empty(n, dtype=np.int8)
+        values = np.empty(n, dtype=np.float32)
+
+        for i in range(n):
+            (layer, position, move), value = q_s_a.popitem()
+
+            layers[i] = layer
+            positions[i] = position
+            move_i[i] = move[0]
+            move_j[i] = move[1]
+            values[i] = value
+
+        chunk_df = pd.DataFrame({
+            "layer": layers,
+            "position": positions,
+            "move_i": move_i,
+            "move_j": move_j,
+            "value": values,
+        })
+
+        chunks.append(chunk_df)
+
+        gc.collect()
+
+    result_df = pd.concat(chunks, ignore_index=True)
+
+    return result_df
+
+
+def save_result(q_s_a, config: TrainConfig, training_summary):
+    config.output_path.parent.mkdir(parents=True, exist_ok=True)
+    config.metadata_path.parent.mkdir(parents=True, exist_ok=True)
+
+    q_s_a_df = q_s_a_to_dataframe_destructive(q_s_a)
+    tmp_output_path = config.output_path.with_suffix(
+        config.output_path.suffix + ".tmp"
+    )
+    q_s_a_df.to_parquet(tmp_output_path, index=False)
+    tmp_output_path.replace(config.output_path)
+
+    metadata = {
         "training_summary": training_summary,
         "config": {
             key: str(value) if isinstance(value, Path) else value
             for key, value in asdict(config).items()
         },
-        "state_layers_count": len(state_layers),
-        "state_layers_shapes": [layer.shape for layer in state_layers],
+        "q_s_a_rows": len(q_s_a_df),
+        "q_s_a_columns": list(q_s_a_df.columns),
     }
 
-    with config.output_path.open("wb") as f:
-        pickle.dump(artifact, f, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp_metadata_path = config.metadata_path.with_suffix(
+        config.metadata_path.suffix + ".tmp"
+    )
+    with tmp_metadata_path.open("wb") as f:
+        pickle.dump(metadata, f, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp_metadata_path.replace(config.metadata_path)
 
-    print(f"Saved q_s_a artifact to: {config.output_path.resolve()}")
+    print(f"Saved q_s_a parquet to: {config.output_path.resolve()}")
+    print(f"Saved training metadata to: {config.metadata_path.resolve()}")
 
 
 def main():
@@ -552,8 +651,9 @@ def main():
     print("Training summary:")
     for key, value in training_summary.items():
         print(f"  {key}: {value}")
-
-    save_result(q_s_a, state_layers, config, training_summary)
+    del state_layers
+    gc.collect()
+    save_result(q_s_a, config, training_summary)
 
 
 if __name__ == "__main__":
